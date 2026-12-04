@@ -1,0 +1,182 @@
+# Baseado no workflow swift-android.yml do wabiverse/swift-usd
+# (derivado do swift-cross-ui, licença MIT).
+# Baixa o código do wabiverse/swift-usd, compila o UsdView para Android, tenta
+# o Gradle, assina o APK com chave de debug e publica o resultado como
+# artefato para baixar pelo celular.
+
+name: Build UsdView APK
+
+# Disparo manual: Actions > Build UsdView APK > Run workflow.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: UsdView APK (Swift ${{ matrix.swift }})
+    strategy:
+      matrix:
+        os: [macos-26]
+        swift: ["6.3"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    env:
+      # Valores do workflow original. Snapshots do Swift podem ser removidos
+      # com o tempo; se o download falhar, atualize os dois valores abaixo a
+      # partir de https://www.swift.org/api/v1/install/dev/6.3/android-sdk.json
+      SWIFT_RELEASE: swift-6.3-DEVELOPMENT-SNAPSHOT-2026-05-01-a
+      SWIFT_ANDROID_SDK_CHECKSUM: 27a0e63264d1b8512522d3a07407ae3d2774eb07d28279ef58e96d1dc2ab720d
+      SWIFT_BUNDLER_TAG: v3.1.0-furby.2
+      SWIFTUSD_ANDROID_SUPPORT_ENABLED: 1
+
+    steps:
+      - name: Setup Xcode (Swift 6.3)
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: "latest-stable"
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Checkout wabiverse/swift-usd
+        uses: actions/checkout@v4
+        with:
+          repository: wabiverse/swift-usd
+
+      - name: Check Bundler.toml
+        run: ls -la Bundler.toml
+
+      - name: Setup Java 17 (Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Swift Bundler
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          gh release download "$SWIFT_BUNDLER_TAG" --repo furbytm/swift-bundler --pattern 'swift-bundler-*-macos-universal*'
+          shasum -a 256 -c swift-bundler-*-macos-universal.sha256
+          mv swift-bundler-*-macos-universal swift-bundler
+          rm swift-bundler-*-macos-universal.sha256
+          chmod +x swift-bundler
+          ./swift-bundler --version
+
+      - name: Install Swiftly
+        shell: bash
+        run: |
+          curl -O https://download.swift.org/swiftly/darwin/swiftly.pkg && \
+            installer -pkg swiftly.pkg -target CurrentUserHomeDirectory && \
+            ~/.swiftly/bin/swiftly init --quiet-shell-followup --skip-install && \
+            . "${SWIFTLY_HOME_DIR:-$HOME/.swiftly}/env.sh" && \
+            hash -r
+
+      - name: Install Swift 6.3 snapshot
+        shell: bash
+        run: |
+          ~/.swiftly/bin/swiftly install --use $SWIFT_RELEASE
+
+      - name: Install Swift for Android SDK and NDK
+        shell: bash
+        run: |
+          ~/.swiftly/bin/swift sdk install \
+            https://download.swift.org/swift-6.3-branch/android-sdk/$SWIFT_RELEASE/${SWIFT_RELEASE}_android.artifactbundle.tar.gz \
+            --checksum $SWIFT_ANDROID_SDK_CHECKSUM
+          cd ~/Library/org.swift.swiftpm || cd ~/.config/swiftpm || cd ~/.local/swiftpm || cd ~/.swiftpm || cd /root/.swiftpm
+          cd swift-sdks/${SWIFT_RELEASE}_android.artifactbundle/swift-android
+          curl -fSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27d-$(uname -s).zip
+          unzip -qo ndk.zip
+          export ANDROID_NDK_HOME=$PWD/android-ndk-r27d
+          ./scripts/setup-android-sdk.sh
+
+      - name: Build UsdView for Android
+        shell: bash
+        run: |
+          set -o pipefail
+          ./swift-bundler bundle UsdView --platform Android 2>&1 | tee build.log | xcbeautify --preserve-unbeautified --renderer github-actions
+
+      - name: List generated files (debug)
+        if: always()
+        shell: bash
+        run: |
+          echo "== APKs =="
+          find . -name "*.apk" -not -path "*/node_modules/*" 2>/dev/null || true
+          echo "== Projetos Gradle =="
+          find . \( -name gradlew -o -name build.gradle -o -name build.gradle.kts \) -not -path "*/node_modules/*" 2>/dev/null || true
+
+      - name: Gradle assembleDebug (se o bundler gerou um projeto Gradle)
+        shell: bash
+        run: |
+          GRADLEW=$(find . -name gradlew -not -path "*/node_modules/*" 2>/dev/null | head -1)
+          if [ -n "$GRADLEW" ]; then
+            DIR=$(dirname "$GRADLEW")
+            echo "Projeto Gradle com wrapper em $DIR"
+            cd "$DIR"
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            BG=$(find . \( -name build.gradle -o -name build.gradle.kts \) -not -path "*/node_modules/*" 2>/dev/null | head -1)
+            if [ -n "$BG" ]; then
+              echo "Projeto Gradle sem wrapper em $(dirname "$BG")"
+              gradle -p "$(dirname "$BG")" assembleDebug --no-daemon --stacktrace
+            else
+              echo "Nenhum projeto Gradle encontrado; usando o APK do bundler, se houver."
+            fi
+          fi
+
+      - name: Collect APKs
+        shell: bash
+        run: |
+          mkdir -p dist
+          i=0
+          find . -name "*.apk" -not -path "./dist/*" -not -path "*/node_modules/*" 2>/dev/null | while read -r apk; do
+            i=$((i+1))
+            cp "$apk" "dist/${i}-$(basename "$apk")"
+          done
+          ls -la dist
+          if ! ls dist/*.apk >/dev/null 2>&1; then
+            echo "::error::Nenhum APK foi gerado. Veja build.log e a listagem acima."
+            exit 1
+          fi
+
+      - name: Sign APKs with a debug key (para instalar no celular)
+        shell: bash
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          ZIPALIGN=$(ls "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ] || [ -z "$ZIPALIGN" ]; then
+            echo "apksigner/zipalign nao encontrados; mantendo os APKs como estao."
+            exit 0
+          fi
+          keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+            -alias debugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Debug,O=Debug,C=US"
+          for apk in dist/*.apk; do
+            if "$APKSIGNER" verify "$apk" >/dev/null 2>&1; then
+              echo "$apk ja esta assinado"
+              continue
+            fi
+            "$ZIPALIGN" -f -p 4 "$apk" "$apk.aligned"
+            "$APKSIGNER" sign --ks debug.keystore --ks-pass pass:android \
+              --key-pass pass:android --ks-key-alias debugkey \
+              --out "${apk%.apk}-signed.apk" "$apk.aligned"
+            rm -f "$apk.aligned"
+          done
+          ls -la dist
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: UsdView-android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
